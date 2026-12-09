@@ -1,0 +1,204 @@
+name: Nightly naughty-or-nice sweep
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  sweep:
+    name: Scan repos and publish list
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Scan repositories, publish issue, and summarize
+        id: sweep
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SCAN_ROOT="$RUNNER_TEMP/naughty-scan"
+          REPORT_FILE="$RUNNER_TEMP/naughty-or-nice-report.md"
+          DETAILS_FILE="$RUNNER_TEMP/naughty-or-nice-details.md"
+          rm -rf "$SCAN_ROOT"
+          mkdir -p "$SCAN_ROOT"
+          : > "$DETAILS_FILE"
+
+          scan_date="$(date -u +%Y-%m-%d)"
+          scan_time="$(date -u +%H:%M:%SZ)"
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          repos=("Aws8/guildmas-automation" "Aws8/gingerbread-village")
+
+          grand_todo=0
+          grand_fixme=0
+          grand_hack=0
+          grand_total=0
+          table_rows=""
+
+          count_marker_lines() {
+            local file="$1"
+            local marker="$2"
+            local count
+            count="$(grep -c "$marker" "$file" 2>/dev/null || true)"
+            printf '%s' "${count:-0}"
+          }
+
+          scan_repo_files() {
+            local root="$1"
+            find "$root" -type f \
+              \( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cxx' \
+                -o -name '*.h' -o -name '*.hpp' -o -name '*.js' -o -name '*.jsx' \
+                -o -name '*.ts' -o -name '*.tsx' -o -name '*.py' -o -name '*.java' \
+                -o -name '*.go' -o -name '*.rb' -o -name '*.rs' -o -name '*.php' \
+                -o -name '*.cs' -o -name '*.swift' -o -name '*.kt' -o -name '*.kts' \
+                -o -name '*.scala' -o -name '*.pl' -o -name '*.pm' -o -name '*.lua' \
+                -o -name '*.sql' -o -name '*.html' -o -name '*.css' -o -name '*.scss' \
+                -o -name '*.vue' -o -name '*.svelte' \) \
+              ! -path '*/.git/*' \
+              ! -path '*/.github/*' \
+              ! -path '*/node_modules/*' \
+              ! -path '*/vendor/*' \
+              ! -path '*/dist/*' \
+              ! -path '*/build/*' \
+              ! -path '*/coverage/*' \
+              -print0
+          }
+
+          for repo in "${repos[@]}"; do
+            repo_name="${repo#*/}"
+            dest="$SCAN_ROOT/$repo_name"
+            clone_log="$SCAN_ROOT/$repo_name.clone.log"
+            matches_file="$SCAN_ROOT/$repo_name.matches.txt"
+            : > "$matches_file"
+
+            clone_note="✅ cloned and scanned"
+            commit_label="unavailable"
+            if git clone --depth 1 "https://github.com/${repo}.git" "$dest" >"$clone_log" 2>&1; then
+              commit_label="$(git -C "$dest" rev-parse --short HEAD 2>/dev/null || printf 'empty repository')"
+              scan_repo_files "$dest" | xargs -0r grep -n -H -I -E '\b(TODO|FIXME|HACK)\b' >"$matches_file" 2>/dev/null || true
+            else
+              clone_note="⚠️ clone failed; no files could be scanned"
+            fi
+
+            todo_count="$(count_marker_lines "$matches_file" TODO)"
+            fixme_count="$(count_marker_lines "$matches_file" FIXME)"
+            hack_count="$(count_marker_lines "$matches_file" HACK)"
+            total_lines="$(wc -l < "$matches_file" | tr -d ' ')"
+            naughty_count=$((fixme_count + hack_count))
+
+            grand_todo=$((grand_todo + todo_count))
+            grand_fixme=$((grand_fixme + fixme_count))
+            grand_hack=$((grand_hack + hack_count))
+            grand_total=$((grand_total + total_lines))
+
+            if [ "$clone_note" != "✅ cloned and scanned" ]; then
+              verdict="⚠️ scan incomplete"
+            elif [ "$naughty_count" -gt 0 ]; then
+              verdict="🧨 naughty"
+            elif [ "$todo_count" -gt 0 ]; then
+              verdict="🍪 nice-ish"
+            else
+              verdict="✨ nice"
+            fi
+
+            table_rows+="| [\`${repo}\`](https://github.com/${repo}) | ${todo_count} | ${fixme_count} | ${hack_count} | ${total_lines} | ${verdict} |"$'\n'
+
+            {
+              printf '### `%s`\n\n' "$repo"
+              printf -- '- Clone status: %s\n' "$clone_note"
+              printf -- '- Scanned revision: `%s`\n' "$commit_label"
+              printf -- '- Marker lines found: **%s**\n\n' "$total_lines"
+
+              if [ -s "$matches_file" ]; then
+                printf '| File | Line | Marker | Snippet |\n'
+                printf '|---|---:|---|---|\n'
+                displayed=0
+                while IFS= read -r match; do
+                  if [ "$displayed" -ge 75 ]; then
+                    break
+                  fi
+                  rel="${match#${dest}/}"
+                  file_part="${rel%%:*}"
+                  rest="${rel#*:}"
+                  line_no="${rest%%:*}"
+                  snippet="${rest#*:}"
+                  marker="$(printf '%s' "$snippet" | grep -oE 'TODO|FIXME|HACK' | head -n 1 || true)"
+                  marker="${marker:-UNKNOWN}"
+                  snippet="$(printf '%s' "$snippet" | sed 's/|/\\|/g' | cut -c1-160)"
+                  printf '| `%s` | `%s` | `%s` | %s |\n' "$file_part" "$line_no" "$marker" "$snippet"
+                  displayed=$((displayed + 1))
+                done < "$matches_file"
+                if [ "$total_lines" -gt "$displayed" ]; then
+                  printf '\n_Showing the first %s marker lines; %s total were found._\n' "$displayed" "$total_lines"
+                fi
+              else
+                printf '_No code-file markers found. The elves approve._\n'
+              fi
+              printf '\n'
+            } >> "$DETAILS_FILE"
+          done
+
+          cat > "$REPORT_FILE" <<EOF_REPORT
+          # 🎄 Naughty-or-Nice List — ${scan_date}
+          
+          Generated at **${scan_time} UTC** by [Nightly naughty-or-nice sweep](${run_url}).
+          
+          Santa's automation elves cloned each repository, scanned code-like files for lingering \`TODO\`, \`FIXME\`, and \`HACK\` comments, then sorted what they found. Nice-ish chores are \`TODO\`; naughty pieces of coal are \`FIXME\` and \`HACK\`.
+          
+          <!-- guildmas-scan: todo=${grand_todo} fixme=${grand_fixme} hack=${grand_hack} total=${grand_total} -->
+          
+          ## Summary
+          
+          | Repository | Nice-ish TODO | Naughty FIXME | Naughty HACK | Total marker lines | Verdict |
+          |---|---:|---:|---:|---:|---|
+          ${table_rows}
+          ## Grand totals
+          
+          - 🍪 Nice-ish TODO lines: **${grand_todo}**
+          - 🧨 Naughty FIXME lines: **${grand_fixme}**
+          - 🛠️ Naughty HACK lines: **${grand_hack}**
+          - 🎁 Total marker lines: **${grand_total}**
+          
+          ## Findings
+          
+          $(cat "$DETAILS_FILE")
+
+          ---
+          
+          _This issue is maintained automatically. Re-running the sweep updates the current open list instead of scattering duplicate wish lists around the workshop._
+          EOF_REPORT
+
+          issue_title="🎄 Naughty-or-Nice List — ${scan_date}"
+          existing_issue="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 --json number,title \
+            --jq '[.[] | select(.title | contains("Naughty-or-Nice List"))] | sort_by(.number) | reverse | .[0].number // empty')"
+
+          if [ -n "$existing_issue" ]; then
+            gh issue edit "$existing_issue" --repo "$GITHUB_REPOSITORY" --title "$issue_title" --body-file "$REPORT_FILE"
+            issue_url="$(gh issue view "$existing_issue" --repo "$GITHUB_REPOSITORY" --json url --jq '.url')"
+            issue_action="updated"
+            issue_number="$existing_issue"
+          else
+            issue_url="$(gh issue create --repo "$GITHUB_REPOSITORY" --title "$issue_title" --body-file "$REPORT_FILE")"
+            issue_action="created"
+            issue_number="${issue_url##*/}"
+          fi
+
+          printf 'issue_url=%s\n' "$issue_url" >> "$GITHUB_OUTPUT"
+          printf 'issue_number=%s\n' "$issue_number" >> "$GITHUB_OUTPUT"
+          printf 'total_markers=%s\n' "$grand_total" >> "$GITHUB_OUTPUT"
+
+          {
+            printf '# 🎅 Guildmas sweep complete\n\n'
+            printf -- '- Issue %s: %s\n' "$issue_action" "$issue_url"
+            printf -- '- Run: %s\n' "$run_url"
+            printf -- '- Total marker lines: **%s**\n\n' "$grand_total"
+            cat "$REPORT_FILE"
+          } >> "$GITHUB_STEP_SUMMARY"

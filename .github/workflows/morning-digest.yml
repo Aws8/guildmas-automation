@@ -1,0 +1,118 @@
+name: Morning digest chain
+
+on:
+  workflow_run:
+    workflows:
+      - "Nightly naughty-or-nice sweep"
+    types:
+      - completed
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  digest:
+    name: Post festive morning digest
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Find latest naughty-or-nice issue
+        id: issue
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          issue_number="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 --json number,title \
+            --jq '[.[] | select(.title | contains("Naughty-or-Nice List"))] | sort_by(.number) | reverse | .[0].number // empty')"
+
+          if [ -z "$issue_number" ]; then
+            echo "No open naughty-or-nice issue exists yet. Run the nightly sweep first." >&2
+            exit 1
+          fi
+
+          printf 'number=%s\n' "$issue_number" >> "$GITHUB_OUTPUT"
+
+      - name: Post digest comment
+        id: comment
+        shell: bash
+        env:
+          ISSUE_NUMBER: ${{ steps.issue.outputs.number }}
+        run: |
+          set -euo pipefail
+
+          DIGEST_FILE="$RUNNER_TEMP/guildmas-morning-digest.md"
+          digest_date="$(date -u +%Y-%m-%d)"
+          digest_time="$(date -u +%H:%M:%SZ)"
+          digest_run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+          issue_json="$(gh issue view "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --json url,title,body)"
+          issue_url="$(printf '%s' "$issue_json" | jq -r '.url')"
+          issue_title="$(printf '%s' "$issue_json" | jq -r '.title')"
+          issue_body="$(printf '%s' "$issue_json" | jq -r '.body')"
+
+          scan_metadata="$(printf '%s\n' "$issue_body" | sed -n 's/.*<!-- guildmas-scan: todo=\([0-9][0-9]*\) fixme=\([0-9][0-9]*\) hack=\([0-9][0-9]*\) total=\([0-9][0-9]*\).*/\1 \2 \3 \4/p' | head -n 1)"
+          todo_count=""
+          fixme_count=""
+          hack_count=""
+          total_count=""
+          if [ -n "$scan_metadata" ]; then
+            read -r todo_count fixme_count hack_count total_count <<< "$scan_metadata" || true
+          fi
+          todo_count="${todo_count:-unknown}"
+          fixme_count="${fixme_count:-unknown}"
+          hack_count="${hack_count:-unknown}"
+          total_count="${total_count:-unknown}"
+
+          if [ "$GITHUB_EVENT_NAME" = "workflow_run" ]; then
+            trigger_name="$(jq -r '.workflow_run.name // "unknown workflow"' "$GITHUB_EVENT_PATH")"
+            trigger_conclusion="$(jq -r '.workflow_run.conclusion // "unknown"' "$GITHUB_EVENT_PATH")"
+            trigger_run_url="$(jq -r '.workflow_run.html_url // ""' "$GITHUB_EVENT_PATH")"
+            trigger_branch="$(jq -r '.workflow_run.head_branch // "unknown"' "$GITHUB_EVENT_PATH")"
+            chain_sentence="This digest exists because <code>${trigger_name}</code> completed with <code>${trigger_conclusion}</code> on <code>${trigger_branch}</code>; automation #1 really kicked off automation #2."
+          else
+            trigger_name="manual workflow_dispatch rehearsal"
+            trigger_conclusion="manual"
+            trigger_run_url="$digest_run_url"
+            chain_sentence="This digest was manually dispatched as a rehearsal of the chained morning automation."
+          fi
+
+          cat > "$DIGEST_FILE" <<EOF_DIGEST
+          ## ☕ Morning digest — ${digest_date}
+          
+          Good morning, workshop team! ${chain_sentence}
+          
+          - 🎄 Triggering sweep run: <${trigger_run_url}>
+          - 🔁 This digest run: <${digest_run_url}>
+          - 📜 Naughty-or-nice list: <${issue_url}> — **${issue_title}**
+          - 🕰️ Digest written at: **${digest_time} UTC**
+          
+          ### Today's elf-sized summary
+          
+          | Chore flavor | Count |
+          |---|---:|
+          | 🍪 Nice-ish <code>TODO</code> lines | ${todo_count} |
+          | 🧨 Naughty <code>FIXME</code> lines | ${fixme_count} |
+          | 🛠️ Naughty <code>HACK</code> lines | ${hack_count} |
+          | 🎁 Total marker lines | ${total_count} |
+          
+          ### Festive joke of the morning
+          
+          Why did Santa's automation refuse to use the chimney? It preferred a well-maintained **pipe-line**. Ho ho ho! 🎅
+          
+          _Automatically posted by the Morning digest chain workflow. May your queues be merry and your merge conflicts few._
+          EOF_DIGEST
+
+          gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$DIGEST_FILE"
+
+          {
+            printf '# ☕ Morning digest posted\n\n'
+            printf -- '- Issue: %s\n' "$issue_url"
+            printf -- '- Trigger source: %s\n' "$trigger_name"
+            printf -- '- Trigger conclusion: %s\n' "$trigger_conclusion"
+            printf -- '- Digest run: %s\n\n' "$digest_run_url"
+            cat "$DIGEST_FILE"
+          } >> "$GITHUB_STEP_SUMMARY"
